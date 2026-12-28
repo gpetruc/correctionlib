@@ -169,18 +169,12 @@ namespace {
   thread_local std::deque<std::vector<Variable::Type>> TransformScratch::slots_;
   thread_local std::size_t TransformScratch::depth_ = 0;
 
-  std::size_t find_bin_idx(const Variable::Type& value_variant,
+  std::size_t find_bin_idx(double value,
                            const detail::EdgesType &bins_,
                            const detail::FlowBehavior &flow,
                            std::size_t variableIdx,
                            const char *name)
   {
-    double value = std::visit([](auto&& arg) -> double {
-      using T = std::decay_t<decltype(arg)>;
-      if constexpr (std::is_same_v<T, int64_t>) return static_cast<double>(arg);
-      else if constexpr (std::is_same_v<T, double>) return arg;
-      else throw std::logic_error("I should not have ever seen a string");
-      }, value_variant);
     if ( auto *bins = std::get_if<detail::UniformBins>(&bins_) ) { // uniform binning
       if (value < bins->low || value >= bins->high) {
         switch (flow) {
@@ -257,6 +251,43 @@ namespace {
     return binIdx;
   }
 
+  std::size_t find_bin_idx(const Variable::Type& value_variant,
+                           const detail::EdgesType &bins_,
+                           const detail::FlowBehavior &flow,
+                           std::size_t variableIdx,
+                           const char *name)
+  {
+    double value = std::visit([](auto&& arg) -> double {
+      using T = std::decay_t<decltype(arg)>;
+      if constexpr (std::is_same_v<T, int64_t>) return static_cast<double>(arg);
+      else if constexpr (std::is_same_v<T, double>) return arg;
+      else throw std::logic_error("I should not have ever seen a string");
+      }, value_variant);
+    return find_bin_idx(value, bins_, flow, variableIdx, name);
+  }
+
+  //! helpers for the positional (varargs) evaluation, see the variadic Correction::evaluate() overload
+  [[noreturn]] void throw_wrong_arg(std::size_t pos, const char* expected, const detail::EvalArg& arg) {
+    static const char* kinds[] = {"a real number", "an integer", "a string"};
+    throw std::runtime_error("Wrong type for input argument " + std::to_string(pos) + ": expected "
+        + expected + ", got " + kinds[static_cast<int>(arg.kind)]);
+  }
+
+  double arg_as_number(const detail::EvalArg& arg, std::size_t pos) {
+    if ( arg.kind == detail::EvalArg::Kind::String ) { throw_wrong_arg(pos, "a real number", arg); }
+    return arg.as_real; // as_real is filled for both real and integer arguments
+  }
+
+  int64_t arg_as_integer(const detail::EvalArg& arg, std::size_t pos) {
+    if ( arg.kind != detail::EvalArg::Kind::Integer ) { throw_wrong_arg(pos, "an integer", arg); }
+    return arg.as_int;
+  }
+
+  std::string_view arg_as_string(const detail::EvalArg& arg, std::size_t pos) {
+    if ( arg.kind != detail::EvalArg::Kind::String ) { throw_wrong_arg(pos, "a string", arg); }
+    return arg.as_str;
+  }
+
   double parse_edge(const rapidjson::Value& edge) {
     if ( edge.IsNumber() ) {
       return edge.GetDouble();
@@ -315,6 +346,26 @@ void Variable::validate(const Type& t) const {
     if ( type_ != VarType::real ) {
       throw std::runtime_error("Input " + name() + " has wrong type: got real-valued expected " + typeStr());
     }
+  }
+}
+
+void Variable::validate(const detail::EvalArg& t) const {
+  switch ( t.kind ) {
+    case detail::EvalArg::Kind::String:
+      if ( type_ != VarType::string ) {
+        throw std::runtime_error("Input " + name() + " has wrong type: got string expected " + typeStr());
+      }
+      break;
+    case detail::EvalArg::Kind::Integer:
+      if ( type_ != VarType::integer ) {
+        throw std::runtime_error("Input " + name() + " has wrong type: got int expected " + typeStr());
+      }
+      break;
+    case detail::EvalArg::Kind::Real:
+      if ( type_ != VarType::real ) {
+        throw std::runtime_error("Input " + name() + " has wrong type: got real-valued expected " + typeStr());
+      }
+      break;
   }
 }
 
@@ -695,6 +746,34 @@ const Content* Category::childAt(const Variable::Type& value) const {
   return child;
 }
 
+const Content* Category::childAt(const detail::EvalArg& value, std::size_t argpos) const {
+  const Content* child = nullptr;
+  if ( const auto* smap = std::get_if<StrMap>(&map_) ) {
+    const std::string_view key = arg_as_string(value, argpos);
+    auto it = smap->find(key); // heterogeneous lookup, no temporary std::string
+    if ( it != smap->end() ) {
+      child = &it->second;
+    } else if ( default_ ) {
+      child = default_.get();
+    } else {
+      throw std::out_of_range("Index not available in Category for input argument " + std::to_string(variableIdx_) + " val: " + std::string(key));
+    }
+  }
+  else if ( const auto* imap = std::get_if<IntMap>(&map_) ) {
+    const int64_t key = arg_as_integer(value, argpos);
+    auto it = imap->find(key);
+    if ( it != imap->end() ) {
+      child = &it->second;
+    } else if ( default_ ) {
+      child = default_.get();
+    } else {
+      throw std::out_of_range("Index not available in Category for input argument " + std::to_string(variableIdx_) + " val: " + std::to_string(key));
+    }
+  }
+
+  return child;
+}
+
 Correction::Correction(const JSONObject& json) :
   name_(json.getRequired<const char *>("name")),
   description_(json.getOptional<const char*>("description").value_or("")),
@@ -728,7 +807,7 @@ Correction::Correction(const Correction& source, std::vector<std::optional<Varia
   fixed_(std::move(fixed))
 {
   for (size_t i = 0; i < fullInputs_.size(); ++i) {
-    if ( ! fixed_[i] ) { inputs_.push_back(fullInputs_[i]); }
+    if ( ! fixed_[i] ) { inputs_.push_back(fullInputs_[i]); freeIdx_.push_back(i); }
   }
 }
 
@@ -758,6 +837,75 @@ double Correction::evaluate_unchecked(const std::vector<Variable::Type>& values)
     else { bvalues[i] = values[j++]; }
   }
   return std::visit(node_evaluate{bvalues}, data_);
+}
+
+double Correction::evaluate_args(const detail::EvalArg* args, std::size_t nargs) const {
+  if ( nargs != inputs_.size() ) {
+    throw std::invalid_argument("Incorrect number of inputs (got " + std::to_string(nargs)
+          + ", expected " + std::to_string(inputs_.size()) + ")");
+  }
+  for (std::size_t i = 0; i < nargs; ++i) {
+    inputs_[i].validate(args[i]);
+  }
+  std::size_t consumed = 0;
+  double out = evaluate_args_node(data_, args, nargs, consumed);
+  if ( consumed != nargs ) {
+    throw std::runtime_error("Correction " + name_ + ": positional evaluation consumed only " + std::to_string(consumed)
+        + " of " + std::to_string(nargs) + " arguments: the evaluation tree does not consume the inputs in their declared order");
+  }
+  return out;
+}
+
+double Correction::evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed) const {
+  auto requireArg = [&](const char* nodekind) -> const detail::EvalArg& {
+    if ( consumed >= nargs ) {
+      throw std::runtime_error("Correction " + name_ + ": missing argument " + std::to_string(consumed)
+            + " for the " + nodekind + " node in positional evaluation");
+    }
+    return args[consumed];
+  };
+  auto checkOrder = [&](std::size_t varIdx, const char* nodekind) {
+    if ( varIdx != freeIndexAt(consumed) ) {
+      throw std::runtime_error("Correction " + name_ + ": positional evaluation requires the evaluation tree to consume"
+            " the inputs in their declared order, but the " + nodekind + " node for input " + std::to_string(varIdx)
+            + " is reached at argument " + std::to_string(consumed));
+    }
+  };
+
+  if ( const auto* cat = std::get_if<Category>(&node) ) {
+    requireArg("category");
+    checkOrder(cat->variableIdx_, "category");
+    const Content* child = cat->childAt(args[consumed], consumed);
+    ++consumed;
+    return evaluate_args_node(*child, args, nargs, consumed);
+  }
+  if ( const auto* bin = std::get_if<Binning>(&node) ) {
+    requireArg("binning");
+    checkOrder(bin->variableIdx_, "binning");
+    const std::size_t binIdx = find_bin_idx(arg_as_number(args[consumed], consumed), bin->bins_, bin->flow_, bin->variableIdx_, "Binning");
+    ++consumed;
+    return evaluate_args_node(bin->contents_[binIdx], args, nargs, consumed);
+  }
+  if ( const auto* mb = std::get_if<MultiBinning>(&node) ) {
+    std::size_t idx = 0;
+    for (std::size_t dim = 0; dim < mb->axes_.size(); ++dim) {
+      const auto& axis = mb->axes_[dim];
+      requireArg("multibinning");
+      checkOrder(axis.variableIdx, "multibinning");
+      const std::size_t localidx = find_bin_idx(arg_as_number(args[consumed], consumed), axis.bins, mb->flow_, axis.variableIdx, "MultiBinning");
+      ++consumed;
+      if ( localidx == mb->nbins(dim) ) { // find_bin_idx is indicating we need to return the default value
+        return evaluate_args_node(mb->content_.back(), args, nargs, consumed);
+      }
+      idx += localidx * axis.stride;
+    }
+    return evaluate_args_node(mb->content_[idx], args, nargs, consumed);
+  }
+  if ( const auto* value = std::get_if<double>(&node) ) {
+    return *value;
+  }
+  throw std::runtime_error("Correction " + name_ + ": positional evaluation only supports category, binning, multibinning"
+        " and constant nodes (use evaluate(values) for corrections containing formulas, transforms, hashprng or lwtnn nodes)");
 }
 
 size_t Correction::firstFreeIndex() const {

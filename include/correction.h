@@ -1,9 +1,13 @@
 #ifndef CORRECTION_H
 #define CORRECTION_H
 
+#include <array>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 #include <variant>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +19,19 @@ namespace correction {
 constexpr int evaluator_version { 2 };
 
 class JSONObject; // internal wrapper around rapidjson
+
+namespace detail {
+  //! Lightweight tagged scalar used to pass positional arguments to the variadic
+  //! Correction::evaluate() overload, so that simple lookups need neither a
+  //! std::vector nor a std::variant to be built at every call.
+  struct EvalArg {
+    enum class Kind : unsigned char {Real, Integer, String};
+    Kind kind;
+    double as_real = 0.; // Real: the value; Integer: the same value, widened
+    int64_t as_int = 0;
+    std::string_view as_str;
+  };
+}
 
 class Variable {
   public:
@@ -29,6 +46,8 @@ class Variable {
     VarType type() const { return type_; };
     std::string typeStr() const;
     void validate(const Type& t) const;
+    // same checks as validate(const Type&), on a positional (varargs) evaluation argument
+    void validate(const detail::EvalArg& t) const;
 
     static Variable from_string(const char * data);
 
@@ -37,6 +56,28 @@ class Variable {
     std::string description_;
     VarType type_;
 };
+
+namespace detail {
+  //! Convert a C++ value into an EvalArg: floating-point types map to Real, integral types to
+  //! Integer, anything convertible to std::string_view maps to String, and Variable::Type is
+  //! mapped to its held alternative.
+  template <typename T>
+  inline EvalArg evalArg(const T& value) {
+    using D = std::decay_t<T>;
+    if constexpr ( std::is_same_v<D, Variable::Type> ) {
+      return std::visit([](const auto& v) { return evalArg(v); }, value);
+    } else if constexpr ( std::is_integral_v<D> ) {
+      return EvalArg{EvalArg::Kind::Integer, static_cast<double>(value), static_cast<int64_t>(value), {}};
+    } else if constexpr ( std::is_floating_point_v<D> ) {
+      return EvalArg{EvalArg::Kind::Real, static_cast<double>(value), 0, {}};
+    } else if constexpr ( std::is_convertible_v<const T&, std::string_view> ) {
+      return EvalArg{EvalArg::Kind::String, 0., 0, std::string_view(value)};
+    } else {
+      static_assert(sizeof(T) == 0, "unsupported argument type for Correction::evaluate(...): use a number, a string or a Variable::Type");
+      return EvalArg{};
+    }
+  }
+}
 
 class Formula;
 class FormulaRef;
@@ -275,9 +316,13 @@ class Category {
     friend class Correction;
     // (bind/rbind prototype) content node for the given value of the category input
     const Content* childAt(const Variable::Type& value) const;
+    // same lookup for a positional (varargs) evaluation argument
+    const Content* childAt(const detail::EvalArg& value, std::size_t argpos) const;
 
-    typedef std::map<int64_t, Content> IntMap;
-    typedef std::map<std::string, Content> StrMap;
+    // transparent comparators so that positional evaluation can look up string keys
+    // with a std::string_view, without building a temporary std::string
+    typedef std::map<int64_t, Content, std::less<>> IntMap;
+    typedef std::map<std::string, Content, std::less<>> StrMap;
     std::variant<IntMap, StrMap> map_;
     std::shared_ptr<const Content> default_;
     size_t variableIdx_;
@@ -295,6 +340,28 @@ class Correction {
     Formula::Ref formula_ref(size_t idx) const { return formula_refs_.at(idx); };
     const Variable& output() const { return output_; };
     double evaluate(const std::vector<Variable::Type>& values) const;
+    /**
+     * @brief Positional overload: evaluate passing one value per input as separate arguments.
+     *
+     * Accepts exactly the same value types as evaluate(values): real inputs take floating-point
+     * arguments, integer inputs take integral arguments, string inputs take std::string /
+     * std::string_view / const char*. No std::vector<std::variant<...>> is built, so this is the
+     * fastest way to evaluate simple corrections (e.g. evaluate(pt, eta, "nominal")).
+     *
+     * The arguments must follow the declared input order, and the evaluation tree must consume the
+     * inputs in that same order (the usual case for category/binning trees); otherwise a
+     * std::runtime_error is thrown. Only "simple" evaluation trees are supported: categories,
+     * binnings, multibinnings and constant values. Corrections containing formulas, transforms,
+     * hashprng or lwtnn nodes must be evaluated with evaluate(values).
+     *
+     * Also works on corrections returned by bind()/rbind(), where the fixed inputs are simply
+     * omitted from the argument list.
+     */
+    template <typename... Args>
+    double evaluate(const Args&... args) const {
+      std::array<detail::EvalArg, sizeof...(Args)> eargs{detail::evalArg(args)...};
+      return evaluate_args(eargs.data(), eargs.size());
+    }
     // evaluate without checking the number and types of values against inputs()
     double evaluate_unchecked(const std::vector<Variable::Type>& values) const;
 
@@ -326,6 +393,14 @@ class Correction {
     Correction(const Correction& source, std::vector<std::optional<Variable::Type>> fixed, Content data);
     // (bind/rbind prototype) helpers
     static Content pruneContent(const Content& node, size_t targetIdx, const Variable::Type& value);
+    // positional (varargs) evaluation: backend of the variadic evaluate() overload
+    double evaluate_args(const detail::EvalArg* args, std::size_t nargs) const;
+    // walks the evaluation tree, consuming the arguments positionally: a category or binning
+    // takes one argument (2 for each multibinning dimension) and delegates the rest to its
+    // daughter, a constant value ends the recursion, anything else throws
+    double evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed) const;
+    // absolute input index of the pos-th free input (the identity for unbound corrections)
+    std::size_t freeIndexAt(std::size_t pos) const { return fixed_.empty() ? pos : freeIdx_.at(pos); }
     size_t firstFreeIndex() const;
     size_t lastFreeIndex() const;
     std::vector<std::optional<Variable::Type>> boundSlots() const;
@@ -340,6 +415,7 @@ class Correction {
     // bound corrections (see bind/rbind): fixed input slots, in the original input ordering
     std::vector<Variable> fullInputs_;
     std::vector<std::optional<Variable::Type>> fixed_;  // empty for unbound corrections
+    std::vector<std::size_t> freeIdx_;  // bound corrections: absolute input indices of the free inputs, in order
     mutable std::map<Variable::Type, Correction::Ref> bindCache_;
     mutable std::mutex bindMutex_;
 };
