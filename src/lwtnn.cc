@@ -102,12 +102,14 @@ double detail::LWTNNEvaluationContext::evaluate(const std::vector<Variable::Type
 }
 
 LWTNN::LWTNN(const JSONObject& json, const Correction& context) :
-  model_(std::make_unique<const detail::LWTNNEvaluationContext>(json, context))
+  model_(std::make_shared<const detail::LWTNNEvaluationContext>(json, context))
 {}
 
 LWTNN::~LWTNN() = default;
 LWTNN::LWTNN(LWTNN&&) = default;
 LWTNN& LWTNN::operator=(LWTNN&&) = default;
+LWTNN::LWTNN(const LWTNN&) = default;
+LWTNN& LWTNN::operator=(const LWTNN&) = default;
 
 double LWTNN::evaluate(const std::vector<Variable::Type>& values) const {
   return model_->evaluate(values);

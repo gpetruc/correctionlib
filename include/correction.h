@@ -6,6 +6,8 @@
 #include <variant>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include "correctionlib_version.h"
 
 namespace correction {
@@ -133,6 +135,9 @@ class Formula {
 
     Formula(const JSONObject& json, const Correction& context, bool generic = false);
     Formula(const JSONObject& json, const std::vector<Variable>& inputs, bool generic = false);
+    // deep copy (the AST is owned): needed so that Content trees can be copied when binding inputs
+    Formula(const Formula& other);
+    Formula& operator=(const Formula& other);
     std::string expression() const { return expression_; };
     const FormulaAst &ast() const { return *ast_; };
     double evaluate(const std::vector<Variable::Type>& values) const;
@@ -151,6 +156,7 @@ class FormulaRef {
   public:
     FormulaRef(const JSONObject& json, const Correction& context);
     double evaluate(const std::vector<Variable::Type>& values) const;
+    const Formula& formula() const { return *formula_; };
 
   private:
     Formula::Ref formula_;
@@ -163,9 +169,10 @@ class Transform {
     double evaluate(const std::vector<Variable::Type>& values) const;
 
   private:
+    friend class Correction;
     size_t variableIdx_;
-    std::unique_ptr<const Content> rule_;
-    std::unique_ptr<const Content> content_;
+    std::shared_ptr<const Content> rule_;
+    std::shared_ptr<const Content> content_;
 };
 
 class HashPRNG {
@@ -174,6 +181,7 @@ class HashPRNG {
     double evaluate(const std::vector<Variable::Type>& values) const;
 
   private:
+    friend class Correction;
     enum class Distribution { stdflat, stdnormal, normal };
     std::vector<size_t> variablesIdx_;
     Distribution dist_;
@@ -194,9 +202,12 @@ class LWTNN {
     ~LWTNN();
     LWTNN(LWTNN&&);
     LWTNN& operator=(LWTNN&&);
+    // the model is shared, so copies are cheap and shallow
+    LWTNN(const LWTNN&);
+    LWTNN& operator=(const LWTNN&);
 
   private:
-    std::unique_ptr<const detail::LWTNNEvaluationContext> model_;
+    std::shared_ptr<const detail::LWTNNEvaluationContext> model_;
 };
 
 namespace detail {
@@ -220,6 +231,10 @@ class Binning {
     double evaluate(const std::vector<Variable::Type>& values) const;
 
   private:
+    friend class Correction;
+    // (bind/rbind prototype) content node for the given value of the binning input
+    const Content* childAt(const Variable::Type& value) const;
+
     detail::EdgesType bins_; // bin edges
     // bin contents: contents_[i] is the value corresponding to bins_[i+1].
     // the default value is at contents_[0]
@@ -243,6 +258,7 @@ class MultiBinning {
     double evaluate(const std::vector<Variable::Type>& values) const;
 
   private:
+    friend class Correction;
     size_t nbins(size_t dimension) const;
 
     std::vector<detail::MultiBinningAxis> axes_;
@@ -256,10 +272,14 @@ class Category {
     double evaluate(const std::vector<Variable::Type>& values) const;
 
   private:
+    friend class Correction;
+    // (bind/rbind prototype) content node for the given value of the category input
+    const Content* childAt(const Variable::Type& value) const;
+
     typedef std::map<int64_t, Content> IntMap;
     typedef std::map<std::string, Content> StrMap;
     std::variant<IntMap, StrMap> map_;
-    std::unique_ptr<const Content> default_;
+    std::shared_ptr<const Content> default_;
     size_t variableIdx_;
 };
 
@@ -278,14 +298,50 @@ class Correction {
     // evaluate without checking the number and types of values against inputs()
     double evaluate_unchecked(const std::vector<Variable::Type>& values) const;
 
+    /**
+     * @brief Fix the value of the first input, returning a correction for the remaining inputs.
+     *
+     * If the first evaluation node is a Category or a Binning consuming the first input, the node is
+     * resolved once and the returned correction evaluates directly the descendant node for the given
+     * value, without any further lookup on the first input (e.g. without string map lookups when the
+     * first input is a string label). Otherwise a std::runtime_error is thrown.
+     *
+     * The returned pointer is owned by this correction (it is allocated on the first call for a given
+     * value and then cached) and stays valid as long as this correction is alive. The bound value is
+     * validated against the input type. The bound input must not be consumed elsewhere in the tree
+     * except by the bound node (formulas or hashprng using it cause an exception).
+     */
+    const Correction* bind(const Variable::Type& value) const;
+    /**
+     * @brief Same as bind(), but fixing the value of the *last* input instead of the first one.
+     *
+     * Since the fixed input is consumed at the bottom of the evaluation tree (e.g. the "scale_factors"
+     * label category at the end of the muon SF inputs), the tree has to be rebuilt with the node for
+     * the given value spliced out, so (unlike bind) each call creates and returns a new correction.
+     */
+    Ref rbind(const Variable::Type& value) const;
+
   private:
+    // build a bound view of `source` with the given input slots fixed and the already-pruned data
+    Correction(const Correction& source, std::vector<std::optional<Variable::Type>> fixed, Content data);
+    // (bind/rbind prototype) helpers
+    static Content pruneContent(const Content& node, size_t targetIdx, const Variable::Type& value);
+    size_t firstFreeIndex() const;
+    size_t lastFreeIndex() const;
+    std::vector<std::optional<Variable::Type>> boundSlots() const;
+
     std::string name_;
     std::string description_;
     int version_;
-    std::vector<Variable> inputs_;
+    std::vector<Variable> inputs_;  // for bound corrections, only the free inputs
     Variable output_;
     std::vector<Formula::Ref> formula_refs_;
     Content data_;
+    // bound corrections (see bind/rbind): fixed input slots, in the original input ordering
+    std::vector<Variable> fullInputs_;
+    std::vector<std::optional<Variable::Type>> fixed_;  // empty for unbound corrections
+    mutable std::map<Variable::Type, Correction::Ref> bindCache_;
+    mutable std::mutex bindMutex_;
 };
 
 typedef Correction::Ref CorrectionPtr; // deprecated

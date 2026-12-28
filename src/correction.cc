@@ -111,6 +111,26 @@ namespace {
     const std::vector<Variable::Type>& values;
   };
 
+  //! helper for bind/rbind: does the formula reference the input with the given (absolute) index?
+  bool ast_uses_input(const FormulaAst& ast, std::size_t targetIdx) {
+    if ( ast.nodetype() == FormulaAst::NodeType::Variable && std::get<std::size_t>(ast.data()) == targetIdx ) {
+      return true;
+    }
+    for (const auto& child : ast.children()) {
+      if ( ast_uses_input(child, targetIdx) ) { return true; }
+    }
+    return false;
+  }
+
+  //! helper for bind/rbind: human-readable value for error messages and bound correction names
+  std::string value_to_string(const Variable::Type& value) {
+    return std::visit([](const auto& arg) -> std::string {
+      using T = std::decay_t<decltype(arg)>;
+      if constexpr ( std::is_same_v<T, std::string> ) { return arg; }
+      else { return std::to_string(arg); }
+    }, value);
+  }
+
   // Per-thread scratch storage for Transform::evaluate.
   // Depth indexing keeps nested Transform evaluations re-entrant-safe.
   class TransformScratch {
@@ -335,6 +355,23 @@ Formula::Formula(const JSONObject& json, const std::vector<Variable>& inputs, bo
   ast_ = std::make_unique<FormulaAst>(FormulaAst::parse(type_, expression_, params, variableIdx, !generic));
 }
 
+Formula::Formula(const Formula& other) :
+  expression_(other.expression_),
+  type_(other.type_),
+  ast_(std::make_unique<FormulaAst>(*other.ast_)),
+  generic_(other.generic_)
+{}
+
+Formula& Formula::operator=(const Formula& other) {
+  if ( this != &other ) {
+    expression_ = other.expression_;
+    type_ = other.type_;
+    ast_ = std::make_unique<FormulaAst>(*other.ast_);
+    generic_ = other.generic_;
+  }
+  return *this;
+}
+
 Formula::Ref Formula::from_string(const char * data, std::vector<Variable>& inputs) {
   return std::make_shared<Formula>(parse_json_object(data, "Formula"), inputs);
 }
@@ -371,8 +408,8 @@ Transform::Transform(const JSONObject& json, const Correction& context) {
   if ( variable.type() == Variable::VarType::string ) {
     throw std::runtime_error("Transform cannot rewrite string inputs");
   }
-  rule_ = std::make_unique<Content>(resolve_content(json.getRequiredValue("rule"), context));
-  content_ = std::make_unique<Content>(resolve_content(json.getRequiredValue("content"), context));
+  rule_ = std::make_shared<const Content>(resolve_content(json.getRequiredValue("rule"), context));
+  content_ = std::make_shared<const Content>(resolve_content(json.getRequiredValue("content"), context));
 }
 
 double Transform::evaluate(const std::vector<Variable::Type>& values) const {
@@ -496,9 +533,13 @@ Binning::Binning(const JSONObject& json, const Correction& context)
 
 double Binning::evaluate(const std::vector<Variable::Type>& values) const
 {
-  std::size_t binIdx = find_bin_idx(values[variableIdx_], bins_, flow_, variableIdx_, "Binning");
-  const Content& child = contents_[binIdx];
-  return std::visit(node_evaluate{values}, child);
+  return std::visit(node_evaluate{values}, *childAt(values[variableIdx_]));
+}
+
+const Content* Binning::childAt(const Variable::Type& value) const
+{
+  std::size_t binIdx = find_bin_idx(value, bins_, flow_, variableIdx_, "Binning");
+  return &contents_[binIdx];
 }
 
 MultiBinning::MultiBinning(const JSONObject& json, const Correction& context)
@@ -616,13 +657,17 @@ Category::Category(const JSONObject& json, const Correction& context)
 
   const auto def = json.FindMember("default");
   if ( def != json.MemberEnd() && ! def->value.IsNull() ) {
-    default_ = std::make_unique<Content>(resolve_content(def->value, context));
+    default_ = std::make_shared<const Content>(resolve_content(def->value, context));
   }
 }
 
 double Category::evaluate(const std::vector<Variable::Type>& values) const {
+  return std::visit(node_evaluate{values}, *childAt(values[variableIdx_]));
+}
+
+const Content* Category::childAt(const Variable::Type& value) const {
   const Content* child = nullptr;
-  if ( auto pval = std::get_if<std::string>(&values[variableIdx_]) ) {
+  if ( auto pval = std::get_if<std::string>(&value) ) {
     const auto& m = std::get<StrMap>(map_);
     auto it = m.find(*pval);
     if ( it != m.end() ) {
@@ -633,7 +678,7 @@ double Category::evaluate(const std::vector<Variable::Type>& values) const {
       throw std::out_of_range("Index not available in Category for input argument " + std::to_string(variableIdx_) + " val: " + *pval);
     }
   }
-  else if ( auto pval = std::get_if<int64_t>(&values[variableIdx_]) ) {
+  else if ( auto pval = std::get_if<int64_t>(&value) ) {
     const auto& m = std::get<IntMap>(map_);
     auto it = m.find(*pval);
     if ( it != m.end() ) {
@@ -647,7 +692,7 @@ double Category::evaluate(const std::vector<Variable::Type>& values) const {
     throw std::runtime_error("Invalid variable type");
   }
 
-  return std::visit(node_evaluate{values}, *child);
+  return child;
 }
 
 Correction::Correction(const JSONObject& json) :
@@ -669,6 +714,22 @@ Correction::Correction(const JSONObject& json) :
   }
 
   data_ = resolve_content(json.getRequiredValue("data"), *this);
+  fullInputs_ = inputs_;
+}
+
+Correction::Correction(const Correction& source, std::vector<std::optional<Variable::Type>> fixed, Content data) :
+  name_(source.name_ + ".bound"),
+  description_(source.description_),
+  version_(source.version_),
+  output_(source.output_),
+  formula_refs_(source.formula_refs_),
+  data_(std::move(data)),
+  fullInputs_(source.fullInputs_),
+  fixed_(std::move(fixed))
+{
+  for (size_t i = 0; i < fullInputs_.size(); ++i) {
+    if ( ! fixed_[i] ) { inputs_.push_back(fullInputs_[i]); }
+  }
 }
 
 double Correction::evaluate(const std::vector<Variable::Type>& values) const {
@@ -683,7 +744,160 @@ double Correction::evaluate(const std::vector<Variable::Type>& values) const {
 }
 
 double Correction::evaluate_unchecked(const std::vector<Variable::Type>& values) const {
-  return std::visit(node_evaluate{values}, data_);
+  if ( fixed_.empty() ) {
+    return std::visit(node_evaluate{values}, data_);
+  }
+  // bound correction (see bind/rbind): expand the free input values into the full input layout,
+  // with the fixed slots pre-filled.
+  // Per-thread scratch storage: like for CompoundCorrection, this call site is not re-entrant,
+  // since the pruned evaluation tree cannot evaluate another bound correction.
+  static thread_local std::vector<Variable::Type> bvalues;
+  bvalues.resize(fixed_.size());
+  for (size_t i = 0, j = 0; i < fixed_.size(); ++i) {
+    if ( fixed_[i] ) { bvalues[i] = *fixed_[i]; }
+    else { bvalues[i] = values[j++]; }
+  }
+  return std::visit(node_evaluate{bvalues}, data_);
+}
+
+size_t Correction::firstFreeIndex() const {
+  if ( fixed_.empty() ) {
+    if ( inputs_.empty() ) { throw std::runtime_error("Correction " + name_ + " has no inputs to bind"); }
+    return 0;
+  }
+  for (size_t i = 0; i < fixed_.size(); ++i) {
+    if ( ! fixed_[i] ) { return i; }
+  }
+  throw std::runtime_error("Correction " + name_ + " has no free inputs left to bind");
+}
+
+size_t Correction::lastFreeIndex() const {
+  if ( fixed_.empty() ) {
+    if ( inputs_.empty() ) { throw std::runtime_error("Correction " + name_ + " has no inputs to bind"); }
+    return inputs_.size() - 1;
+  }
+  for (size_t i = fixed_.size(); i-- > 0; ) {
+    if ( ! fixed_[i] ) { return i; }
+  }
+  throw std::runtime_error("Correction " + name_ + " has no free inputs left to bind");
+}
+
+std::vector<std::optional<Variable::Type>> Correction::boundSlots() const {
+  return fixed_.empty() ? std::vector<std::optional<Variable::Type>>(inputs_.size()) : fixed_;
+}
+
+Content Correction::pruneContent(const Content& node, size_t targetIdx, const Variable::Type& value) {
+  // resolving a category or binning on the bound input: return a copy of the descendant node
+  if ( const auto* cat = std::get_if<Category>(&node) ) {
+    if ( cat->variableIdx_ == targetIdx ) { return Content(*cat->childAt(value)); }
+    Category out = *cat;
+    for (auto& kv : std::get<Category::StrMap>(out.map_)) {
+      kv.second = pruneContent(kv.second, targetIdx, value);
+    }
+    for (auto& kv : std::get<Category::IntMap>(out.map_)) {
+      kv.second = pruneContent(kv.second, targetIdx, value);
+    }
+    if ( out.default_ ) {
+      out.default_ = std::make_shared<const Content>(pruneContent(*out.default_, targetIdx, value));
+    }
+    return out;
+  }
+  if ( const auto* bin = std::get_if<Binning>(&node) ) {
+    if ( bin->variableIdx_ == targetIdx ) { return Content(*bin->childAt(value)); }
+    Binning out = *bin;
+    for (auto& child : out.contents_) {
+      child = pruneContent(child, targetIdx, value);
+    }
+    return out;
+  }
+  if ( const auto* mb = std::get_if<MultiBinning>(&node) ) {
+    for (const auto& axis : mb->axes_) {
+      if ( axis.variableIdx == targetIdx ) {
+        throw std::runtime_error("bind/rbind cannot fix an input of a MultiBinning node");
+      }
+    }
+    MultiBinning out = *mb;
+    for (auto& child : out.content_) {
+      child = pruneContent(child, targetIdx, value);
+    }
+    return out;
+  }
+  if ( const auto* tr = std::get_if<Transform>(&node) ) {
+    if ( tr->variableIdx_ == targetIdx ) {
+      throw std::runtime_error("bind/rbind cannot fix an input rewritten by a Transform node");
+    }
+    Transform out = *tr;
+    out.rule_ = std::make_shared<const Content>(pruneContent(*tr->rule_, targetIdx, value));
+    out.content_ = std::make_shared<const Content>(pruneContent(*tr->content_, targetIdx, value));
+    return out;
+  }
+  if ( const auto* fr = std::get_if<FormulaRef>(&node) ) {
+    if ( ast_uses_input(fr->formula().ast(), targetIdx) ) {
+      throw std::runtime_error("bind/rbind cannot fix an input used by a FormulaRef node");
+    }
+    return node;
+  }
+  if ( const auto* f = std::get_if<Formula>(&node) ) {
+    if ( ast_uses_input(f->ast(), targetIdx) ) {
+      throw std::runtime_error("bind/rbind cannot fix an input used by a Formula node");
+    }
+    return node;
+  }
+  if ( const auto* hp = std::get_if<HashPRNG>(&node) ) {
+    for (size_t idx : hp->variablesIdx_) {
+      if ( idx == targetIdx ) {
+        throw std::runtime_error("bind/rbind cannot fix an input used by a HashPRNG node");
+      }
+    }
+    return node;
+  }
+  if ( std::get_if<LWTNN>(&node) ) {
+    // the inputs used by the network are not introspectable, so be conservative
+    throw std::runtime_error("bind/rbind cannot fix an input of a correction containing a LWTNN node");
+  }
+  // constant value: consumes no inputs, nothing to prune
+  return node;
+}
+
+const Correction* Correction::bind(const Variable::Type& value) const {
+  const size_t idx = firstFreeIndex();
+  fullInputs_.at(idx).validate(value);
+  const Content* child = nullptr;
+  if ( const auto* cat = std::get_if<Category>(&data_) ) {
+    if ( cat->variableIdx_ != idx ) {
+      throw std::runtime_error("Correction::bind(" + value_to_string(value) + "): the first node of " + name_ + " is not a category on the first input");
+    }
+    child = cat->childAt(value);
+  } else if ( const auto* bin = std::get_if<Binning>(&data_) ) {
+    if ( bin->variableIdx_ != idx ) {
+      throw std::runtime_error("Correction::bind(" + value_to_string(value) + "): the first node of " + name_ + " is not a binning on the first input");
+    }
+    child = bin->childAt(value);
+  } else {
+    throw std::runtime_error("Correction::bind(" + value_to_string(value) + "): the first node of " + name_ + " is not a category or binning");
+  }
+  std::lock_guard<std::mutex> lock(bindMutex_);
+  auto it = bindCache_.find(value);
+  if ( it != bindCache_.end() ) { return it->second.get(); }
+  auto fixed = boundSlots();
+  fixed[idx] = value;
+  // the descendant node is copied, so the returned correction is self-contained;
+  // it is allocated once per distinct value and then cached inside this correction
+  Ref out(new Correction(*this, std::move(fixed), Content(*child)));
+  const Correction* ptr = out.get();
+  bindCache_.emplace(value, std::move(out));
+  return ptr;
+}
+
+Correction::Ref Correction::rbind(const Variable::Type& value) const {
+  const size_t idx = lastFreeIndex();
+  fullInputs_.at(idx).validate(value);
+  Content data = pruneContent(data_, idx, value);
+  auto fixed = boundSlots();
+  fixed[idx] = value;
+  // unlike bind, the evaluation tree has to be rebuilt with the last node resolved in all branches,
+  // so each call creates a new correction
+  return Ref(new Correction(*this, std::move(fixed), std::move(data)));
 }
 
 CompoundCorrection::CompoundCorrection(const JSONObject& json, const CorrectionSet& context) :
