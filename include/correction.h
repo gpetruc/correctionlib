@@ -77,6 +77,16 @@ namespace detail {
       return EvalArg{};
     }
   }
+
+  //! Inverse of evalArg(): build a Variable::Type out of a positional evaluation argument.
+  inline Variable::Type toVariableType(const EvalArg& arg) {
+    switch ( arg.kind ) {
+      case EvalArg::Kind::Real: return arg.as_real;
+      case EvalArg::Kind::Integer: return arg.as_int;
+      case EvalArg::Kind::String: return std::string(arg.as_str);
+    }
+    return 0.; // unreachable
+  }
 }
 
 class Formula;
@@ -379,6 +389,20 @@ class Correction {
      * except by the bound node (formulas or hashprng using it cause an exception).
      */
     const Correction* bind(const Variable::Type& value) const;
+    /**
+     * @brief Fix several leading inputs at once: bind(v0, v1, ...) is the same as bind(v0)->bind(v1)->...
+     *
+     * Each argument resolves one more node of the evaluation tree (a category or binning on the
+     * current first free input) exactly as bind(value) does, with value types checked as in
+     * evaluate(). The result is the same cached correction pointer that the chained bind() calls
+     * would return, valid as long as this correction is alive. With no arguments it returns this.
+     */
+    template <typename... Args>
+    const Correction* bind(const Args&... args) const {
+      const Correction* out = this;
+      ((out = out->bind(detail::toVariableType(detail::evalArg(args)))), ...);
+      return out;
+    }
     /**
      * @brief Same as bind(), but fixing the value of the *last* input instead of the first one.
      *
