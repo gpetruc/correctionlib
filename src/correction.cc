@@ -404,10 +404,17 @@ Formula::Formula(const JSONObject& json, const std::vector<Variable>& inputs, bo
     params = parse_number_array(*items, "Formula parameters");
   }
 
+  params_ = params;
   ast_ = std::make_unique<FormulaAst>(FormulaAst::parse(type_, expression_, params, variableIdx, !generic));
-  if ( auto jit = jit::compile(*ast_); jit.fn ) {
-    jit_fn_ = jit.fn;
-    jit_vars_ = std::move(jit.vars);
+  {
+    // JIT codegen uses a parameterised (p[index]) view so one compiled function
+    // serves every parametrisation of the same expression (the cache key is this
+    // body; the known JME bodies are pre-inserted as builtins).
+    auto codegen = FormulaAst::parse(type_, expression_, {}, variableIdx, false);
+    if ( auto jit = jit::compile(codegen); jit.fn ) {
+      jit_fn_ = jit.fn;
+      jit_vars_ = std::move(jit.vars);
+    }
   }
 }
 
@@ -417,7 +424,8 @@ Formula::Formula(const Formula& other) :
   ast_(std::make_unique<FormulaAst>(*other.ast_)),
   generic_(other.generic_),
   jit_fn_(other.jit_fn_),
-  jit_vars_(other.jit_vars_)
+  jit_vars_(other.jit_vars_),
+  params_(other.params_)
 {}
 
 Formula& Formula::operator=(const Formula& other) {
@@ -428,6 +436,7 @@ Formula& Formula::operator=(const Formula& other) {
     generic_ = other.generic_;
     jit_fn_ = other.jit_fn_;
     jit_vars_ = other.jit_vars_;
+    params_ = other.params_;
   }
   return *this;
 }
@@ -443,7 +452,7 @@ double Formula::evaluate(const std::vector<Variable::Type>& values) const {
   if ( jit_fn_ ) {
     double v[jit::kJitMaxVars];
     for ( std::size_t i = 0; i < jit_vars_.size(); ++i ) v[i] = std::get<double>(values[jit_vars_[i]]);
-    return jit_fn_(v, nullptr);
+    return jit_fn_(v, params_.data());
   }
   return ast_->evaluate(values, {});
 }

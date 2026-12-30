@@ -11,6 +11,7 @@
 // CORRECTIONLIB_ENABLE_ROOT_JIT CMake switch is on. Otherwise compile() returns
 // a null function pointer and callers fall back to the AST evaluator.
 #include <cstddef>
+#include <string>
 #include <vector>
 
 namespace correction {
@@ -36,6 +37,12 @@ namespace correction {
     // given expression compiles it (writer lock on insert); later calls with the
     // same generated source just fetch the pointer (reader lock).
     Result compile(const FormulaAst &ast);
+
+    // The generated C expression body for an AST (this is the cache key), and the
+    // slot -> absolute-input-index map it expects in v[]. Parameters are emitted
+    // as p[index] so the body only depends on the expression, not on a particular
+    // parametrisation; pass the matching parameters at evaluation time.
+    std::string emitSource(const FormulaAst &ast, std::vector<std::size_t> &vars);
 
     // True when a ROOT interpreter is available for JIT compilation.
     bool available();

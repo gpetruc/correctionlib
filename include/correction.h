@@ -207,6 +207,7 @@ class Formula {
     bool generic_;
     JitFn jit_fn_{nullptr};              // native code for ast_ (nullptr -> use ast_)
     std::vector<std::size_t> jit_vars_;   // slot -> absolute input index into values[]
+    std::vector<double> params_;         // parameter values passed to the JIT fn (non-generic formulas)
 };
 
 class FormulaRef {
