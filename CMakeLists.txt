@@ -13,6 +13,11 @@ set(CORRECTIONLIB_VERSION_MAJOR "${correctionlib_VERSION_MAJOR}")
 set(CORRECTIONLIB_VERSION_MINOR "${correctionlib_VERSION_MINOR}")
 
 option(BUILD_DEMO "Build demo program" ON)
+# JIT-compile Formula expressions with the ROOT interpreter (cling). This is
+# only possible when ROOT is available at build time; the switch below can turn
+# it off even in a ROOT-enabled build, falling back to the tree-walking AST
+# evaluator. With no ROOT the JIT is disabled regardless of this switch.
+option(CORRECTIONLIB_ENABLE_ROOT_JIT "JIT-compile Formula expressions via the ROOT interpreter when ROOT is available" ON)
 
 set(PKG_INSTALL "correctionlib") ## python package name
 
@@ -39,6 +44,19 @@ FetchContent_MakeAvailable(pybind11)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads)
 find_package(ZLIB)
+
+set(CORRECTIONLIB_WITH_ROOT_JIT OFF)
+if(CORRECTIONLIB_ENABLE_ROOT_JIT)
+  find_package(ROOT QUIET COMPONENTS Core)
+  if(ROOT_FOUND)
+    set(CORRECTIONLIB_WITH_ROOT_JIT ON)
+    message(STATUS "correctionlib: ROOT found, enabling cling-based Formula JIT")
+  else()
+    message(STATUS "correctionlib: ROOT not found, Formula JIT disabled (AST evaluator only)")
+  endif()
+else()
+  message(STATUS "correctionlib: CORRECTIONLIB_ENABLE_ROOT_JIT=OFF, Formula JIT disabled (AST evaluator only)")
+endif()
 
 # Configure lwtnn to build static library only and download dependencies.
 # Eigen comes from the vendored copy rather than from lwtnn's BUILTIN_EIGEN, which
@@ -74,6 +92,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/correctionlib_version.h DESTIN
 add_library(correctionlib SHARED
   src/correction.cc
   src/formula_ast.cc
+  src/formula_jit.cc
   src/detail_impl.cc
   src/lwtnn.cc
   )
@@ -107,6 +126,10 @@ else()
   endif()
 endif()
 target_link_libraries(correctionlib PRIVATE lwtnn-stat)
+if(CORRECTIONLIB_WITH_ROOT_JIT)
+  target_compile_definitions(correctionlib PRIVATE CORRECTIONLIB_WITH_ROOT_JIT)
+  target_link_libraries(correctionlib PRIVATE ROOT::Core)
+endif()
 if(ZLIB_FOUND)
   target_link_libraries(correctionlib PRIVATE ZLIB::ZLIB)
 endif()

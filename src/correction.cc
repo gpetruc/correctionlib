@@ -16,6 +16,7 @@
 #include <cstring> // std::memcpy
 #include <random>
 #include "correction.h"
+#include "correction_jit.h"
 #define XXH_INLINE_ALL 1
 #include "xxhash.h"
 #include "pcg_random.hpp"
@@ -404,13 +405,19 @@ Formula::Formula(const JSONObject& json, const std::vector<Variable>& inputs, bo
   }
 
   ast_ = std::make_unique<FormulaAst>(FormulaAst::parse(type_, expression_, params, variableIdx, !generic));
+  if ( auto jit = jit::compile(*ast_); jit.fn ) {
+    jit_fn_ = jit.fn;
+    jit_vars_ = std::move(jit.vars);
+  }
 }
 
 Formula::Formula(const Formula& other) :
   expression_(other.expression_),
   type_(other.type_),
   ast_(std::make_unique<FormulaAst>(*other.ast_)),
-  generic_(other.generic_)
+  generic_(other.generic_),
+  jit_fn_(other.jit_fn_),
+  jit_vars_(other.jit_vars_)
 {}
 
 Formula& Formula::operator=(const Formula& other) {
@@ -419,6 +426,8 @@ Formula& Formula::operator=(const Formula& other) {
     type_ = other.type_;
     ast_ = std::make_unique<FormulaAst>(*other.ast_);
     generic_ = other.generic_;
+    jit_fn_ = other.jit_fn_;
+    jit_vars_ = other.jit_vars_;
   }
   return *this;
 }
@@ -431,10 +440,20 @@ double Formula::evaluate(const std::vector<Variable::Type>& values) const {
   if ( generic_ ) {
     throw std::runtime_error("Generic formulas must be evaluated with parameters");
   }
+  if ( jit_fn_ ) {
+    double v[jit::kJitMaxVars];
+    for ( std::size_t i = 0; i < jit_vars_.size(); ++i ) v[i] = std::get<double>(values[jit_vars_[i]]);
+    return jit_fn_(v, nullptr);
+  }
   return ast_->evaluate(values, {});
 }
 
 double Formula::evaluate(const std::vector<Variable::Type>& values, const std::vector<double>& params) const {
+  if ( jit_fn_ ) {
+    double v[jit::kJitMaxVars];
+    for ( std::size_t i = 0; i < jit_vars_.size(); ++i ) v[i] = std::get<double>(values[jit_vars_[i]]);
+    return jit_fn_(v, params.data());
+  }
   return ast_->evaluate(values, params);
 }
 

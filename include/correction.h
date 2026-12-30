@@ -183,6 +183,8 @@ class FormulaAst {
 class Formula {
   public:
     typedef std::shared_ptr<const Formula> Ref;
+    // optional JIT-compiled evaluator: reads free vars from v[slot], params from p[idx]
+    using JitFn = double (*)(const double *, const double *);
 
     Formula(const JSONObject& json, const Correction& context, bool generic = false);
     Formula(const JSONObject& json, const std::vector<Variable>& inputs, bool generic = false);
@@ -191,6 +193,8 @@ class Formula {
     Formula& operator=(const Formula& other);
     std::string expression() const { return expression_; };
     const FormulaAst &ast() const { return *ast_; };
+    // true when a compiled evaluator is used instead of the AST tree-walk
+    bool hasJit() const { return jit_fn_ != nullptr; };
     double evaluate(const std::vector<Variable::Type>& values) const;
     double evaluate(const std::vector<Variable::Type>& values, const std::vector<double>& parameters) const;
 
@@ -201,6 +205,8 @@ class Formula {
     FormulaAst::ParserType type_;
     std::unique_ptr<FormulaAst> ast_;
     bool generic_;
+    JitFn jit_fn_{nullptr};              // native code for ast_ (nullptr -> use ast_)
+    std::vector<std::size_t> jit_vars_;   // slot -> absolute input index into values[]
 };
 
 class FormulaRef {
