@@ -867,6 +867,11 @@ double Correction::evaluate_unchecked(const std::vector<Variable::Type>& values)
   return std::visit(node_evaluate{bvalues}, data_);
 }
 
+double Correction::evaluate_unchecked_args(const detail::EvalArg* args, std::size_t nargs) const {
+  std::size_t consumed = 0;
+  return evaluate_args_node(data_, args, nargs, consumed, false);
+}
+
 double Correction::evaluate_args(const detail::EvalArg* args, std::size_t nargs) const {
   if ( nargs != inputs_.size() ) {
     throw std::invalid_argument("Incorrect number of inputs (got " + std::to_string(nargs)
@@ -884,15 +889,16 @@ double Correction::evaluate_args(const detail::EvalArg* args, std::size_t nargs)
   return out;
 }
 
-double Correction::evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed) const {
+double Correction::evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed, bool checked) const {
   auto requireArg = [&](const char* nodekind) -> const detail::EvalArg& {
-    if ( consumed >= nargs ) {
+    if ( checked && consumed >= nargs ) {
       throw std::runtime_error("Correction " + name_ + ": missing argument " + std::to_string(consumed)
             + " for the " + nodekind + " node in positional evaluation");
     }
     return args[consumed];
   };
   auto checkOrder = [&](std::size_t varIdx, const char* nodekind) {
+    if ( !checked ) return;
     if ( varIdx != freeIndexAt(consumed) ) {
       throw std::runtime_error("Correction " + name_ + ": positional evaluation requires the evaluation tree to consume"
             " the inputs in their declared order, but the " + nodekind + " node for input " + std::to_string(varIdx)
@@ -905,14 +911,14 @@ double Correction::evaluate_args_node(const Content& node, const detail::EvalArg
     checkOrder(cat->variableIdx_, "category");
     const Content* child = cat->childAt(args[consumed], consumed);
     ++consumed;
-    return evaluate_args_node(*child, args, nargs, consumed);
+    return evaluate_args_node(*child, args, nargs, consumed, checked);
   }
   if ( const auto* bin = std::get_if<Binning>(&node) ) {
     requireArg("binning");
     checkOrder(bin->variableIdx_, "binning");
     const std::size_t binIdx = find_bin_idx(arg_as_number(args[consumed], consumed), bin->bins_, bin->flow_, bin->variableIdx_, "Binning");
     ++consumed;
-    return evaluate_args_node(bin->contents_[binIdx], args, nargs, consumed);
+    return evaluate_args_node(bin->contents_[binIdx], args, nargs, consumed, checked);
   }
   if ( const auto* mb = std::get_if<MultiBinning>(&node) ) {
     std::size_t idx = 0;
@@ -923,11 +929,11 @@ double Correction::evaluate_args_node(const Content& node, const detail::EvalArg
       const std::size_t localidx = find_bin_idx(arg_as_number(args[consumed], consumed), axis.bins, mb->flow_, axis.variableIdx, "MultiBinning");
       ++consumed;
       if ( localidx == mb->nbins(dim) ) { // find_bin_idx is indicating we need to return the default value
-        return evaluate_args_node(mb->content_.back(), args, nargs, consumed);
+        return evaluate_args_node(mb->content_.back(), args, nargs, consumed, checked);
       }
       idx += localidx * axis.stride;
     }
-    return evaluate_args_node(mb->content_[idx], args, nargs, consumed);
+    return evaluate_args_node(mb->content_[idx], args, nargs, consumed, checked);
   }
   if ( const auto* value = std::get_if<double>(&node) ) {
     return *value;
@@ -1140,6 +1146,14 @@ double CompoundCorrection::evaluate(const std::vector<Variable::Type>& values) c
   return evaluate_unchecked(values);
 }
 
+double CompoundCorrection::evaluate_unchecked_args(const detail::EvalArg* args, std::size_t nargs) const {
+  // per-thread scratch: convert the positional arguments once, then reuse the vector path
+  static thread_local std::vector<Variable::Type> avalues;
+  avalues.clear();
+  avalues.reserve(nargs);
+  for (std::size_t i = 0; i < nargs; ++i) avalues.push_back(detail::toVariableType(args[i]));
+  return evaluate_unchecked(avalues);
+}
 double CompoundCorrection::evaluate_unchecked(const std::vector<Variable::Type>& values) const {
   // Per-thread scratch storage. This call site is not re-entrant so we
   // can use a simpler implementation than for TransformScratch
@@ -1155,7 +1169,7 @@ double CompoundCorrection::evaluate_unchecked(const std::vector<Variable::Type>&
   for(const auto& [inmap, corr] : stack_) {
     cvalues.clear();
     for(size_t pos : inmap) cvalues.push_back(ivalues[pos]);
-    sf = corr->evaluate(cvalues);
+    sf = corr->evaluate_unchecked(cvalues);
     for(size_t pos : inputs_update_) {
       switch ( input_op_ ) {
         case UpdateOp::Add: std::get<double>(ivalues[pos]) += sf; break;

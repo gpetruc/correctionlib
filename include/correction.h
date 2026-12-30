@@ -381,6 +381,18 @@ class Correction {
     }
     // evaluate without checking the number and types of values against inputs()
     double evaluate_unchecked(const std::vector<Variable::Type>& values) const;
+    /**
+     * @brief Unchecked positional overload: like evaluate(args...), but without the per-argument
+     * type validation and without the positional-consistency checks, for hot loops whose input
+     * schema was validated once (e.g. at configuration time). Same node support as evaluate(args...).
+     */
+    template <typename... Args>
+    double evaluate_unchecked(const Args&... args) const {
+      std::array<detail::EvalArg, sizeof...(Args)> eargs{detail::evalArg(args)...};
+      return evaluate_unchecked_args(eargs.data(), eargs.size());
+    }
+    // pre-packed backend for the variadic evaluate_unchecked()
+    double evaluate_unchecked_args(const detail::EvalArg* args, std::size_t nargs) const;
 
     /**
      * @brief Fix the value of the first input, returning a correction for the remaining inputs.
@@ -429,7 +441,7 @@ class Correction {
     // walks the evaluation tree, consuming the arguments positionally: a category or binning
     // takes one argument (2 for each multibinning dimension) and delegates the rest to its
     // daughter, a constant value ends the recursion, anything else throws
-    double evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed) const;
+    double evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed, bool checked = true) const;
     // absolute input index of the pos-th free input (the identity for unbound corrections)
     std::size_t freeIndexAt(std::size_t pos) const { return fixed_.empty() ? pos : freeIdx_.at(pos); }
     size_t firstFreeIndex() const;
@@ -467,6 +479,13 @@ class CompoundCorrection {
     double evaluate(const std::vector<Variable::Type>& values) const;
     // evaluate without checking the number and types of values against inputs()
     double evaluate_unchecked(const std::vector<Variable::Type>& values) const;
+    // unchecked positional variants (see Correction::evaluate_unchecked)
+    template <typename... Args>
+    double evaluate_unchecked(const Args&... args) const {
+      std::array<detail::EvalArg, sizeof...(Args)> eargs{detail::evalArg(args)...};
+      return evaluate_unchecked_args(eargs.data(), eargs.size());
+    }
+    double evaluate_unchecked_args(const detail::EvalArg* args, std::size_t nargs) const;
 
   private:
     enum class UpdateOp {Add, Multiply, Divide, Last};
