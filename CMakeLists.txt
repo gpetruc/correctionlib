@@ -13,6 +13,7 @@ set(CORRECTIONLIB_VERSION_MAJOR "${correctionlib_VERSION_MAJOR}")
 set(CORRECTIONLIB_VERSION_MINOR "${correctionlib_VERSION_MINOR}")
 
 option(BUILD_DEMO "Build demo program" ON)
+option(BUILD_TOOLS "Build code-generation tools (gen_builtins)" ON)
 # JIT-compile Formula expressions with the ROOT interpreter (cling). This is
 # only possible when ROOT is available at build time; the switch below can turn
 # it off even in a ROOT-enabled build, falling back to the tree-walking AST
@@ -173,6 +174,20 @@ target_link_libraries(lwtnn_demo PRIVATE correctionlib)
 target_compile_features(lwtnn_demo PUBLIC cxx_std_17)
 if(NOT BUILD_DEMO)
   set_target_properties(lwtnn_demo PROPERTIES EXCLUDE_FROM_ALL ON)
+endif()
+
+# Maintainer tool: regenerates the pre-compiled formula builtins in
+# src/formula_jit.cc from a list of expressions (see src/tools/gen_builtins.cc).
+add_executable(gen_builtins src/tools/gen_builtins.cc)
+target_link_libraries(gen_builtins PRIVATE correctionlib)
+target_compile_features(gen_builtins PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(gen_builtins PRIVATE /W4 /WX)
+else()
+  target_compile_options(gen_builtins PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+if(NOT BUILD_TOOLS)
+  set_target_properties(gen_builtins PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()
 
 install(EXPORT correctionlib-targets FILE correctionlib-targets.cmake DESTINATION ${PKG_INSTALL}/cmake)
