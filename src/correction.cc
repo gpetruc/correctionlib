@@ -132,6 +132,40 @@ namespace {
     }, value);
   }
 
+  //! type code used by assertArgs and by the "expected inputs" lists in error messages
+  char type_code(Variable::VarType type) {
+    switch ( type ) {
+      case Variable::VarType::real: return 'D';
+      case Variable::VarType::integer: return 'I';
+      case Variable::VarType::string: return 'S';
+    }
+    return '?';
+  }
+
+  //! human-readable list of inputs for error messages, e.g. "eta/D, pt/D, scale_factors/S"
+  std::string format_inputs(const std::vector<Variable>& inputs) {
+    std::string out;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if ( i > 0 ) { out += ", "; }
+      out += inputs[i].name() + "/" + type_code(inputs[i].type());
+    }
+    return out;
+  }
+
+  //! human-readable list of positional (name, type) pairs passed to assertArgs
+  std::string format_args(const detail::EvalArg* args, size_t nargs) {
+    std::string out;
+    for (size_t i = 0; i < nargs; i += 2) {
+      if ( i > 0 ) { out += ", "; }
+      out += args[i].kind == detail::EvalArg::Kind::String ? std::string(args[i].as_str) : std::string("?");
+      out += "/";
+      if ( i + 1 < nargs && args[i + 1].kind == detail::EvalArg::Kind::Integer ) { out += char(args[i + 1].as_int); }
+      else if ( i + 1 < nargs && args[i + 1].kind == detail::EvalArg::Kind::String ) { out += std::string(args[i + 1].as_str); }
+      else { out += "?"; }
+    }
+    return out;
+  }
+
   // Per-thread scratch storage for Transform::evaluate.
   // Depth indexing keeps nested Transform evaluations re-entrant-safe.
   class TransformScratch {
@@ -313,6 +347,19 @@ namespace {
     return result;
   }
 } // end of anonymous namespace
+
+namespace correction {
+namespace detail {
+  Variable::Type toVariableType(const EvalArg& arg) {
+    switch ( arg.kind ) {
+      case EvalArg::Kind::Real: return arg.as_real;
+      case EvalArg::Kind::Integer: return arg.as_int;
+      case EvalArg::Kind::String: return std::string(arg.as_str);
+    }
+    return 0.; // unreachable
+  }
+}
+}
 
 Variable::Variable(const JSONObject& json) :
   name_(json.getRequired<const char *>("name")),
@@ -842,7 +889,7 @@ Correction::Correction(const Correction& source, std::vector<std::optional<Varia
 double Correction::evaluate(const std::vector<Variable::Type>& values) const {
   if ( values.size() != inputs_.size() ) {
     throw std::invalid_argument("Incorrect number of inputs (got " + std::to_string(values.size())
-          + ", expected " + std::to_string(inputs_.size()) + ")");
+          + ", expected " + std::to_string(inputs_.size()) + ": " + format_inputs(inputs_) + ")");
   }
   for (size_t i=0; i < inputs_.size(); ++i) {
     inputs_[i].validate(values[i]);
@@ -875,7 +922,7 @@ double Correction::evaluate_unchecked_args(const detail::EvalArg* args, std::siz
 double Correction::evaluate_args(const detail::EvalArg* args, std::size_t nargs) const {
   if ( nargs != inputs_.size() ) {
     throw std::invalid_argument("Incorrect number of inputs (got " + std::to_string(nargs)
-          + ", expected " + std::to_string(inputs_.size()) + ")");
+          + ", expected " + std::to_string(inputs_.size()) + ": " + format_inputs(inputs_) + ")");
   }
   for (std::size_t i = 0; i < nargs; ++i) {
     inputs_[i].validate(args[i]);
@@ -1082,37 +1129,39 @@ Correction::Ref Correction::rbind(const Variable::Type& value) const {
   return Ref(new Correction(*this, std::move(fixed), std::move(data)));
 }
 
-void Correction::assertArgsAt(std::size_t pos) const {
-  if ( pos != inputs_.size() ) {
-    throw std::runtime_error("Correction " + name_ + ": assertArgs got " + std::to_string(pos)
-        + " input(s), but the correction has " + std::to_string(inputs_.size()));
+void Correction::assert_args(const detail::EvalArg* args, std::size_t nargs) const {
+  if ( nargs % 2 != 0 || nargs / 2 != inputs_.size() ) {
+    throw std::runtime_error("Correction " + name_ + ": assertArgs got " + std::to_string(nargs / 2)
+        + " input(s) (" + format_args(args, nargs) + "), but the correction has " + std::to_string(inputs_.size())
+        + " (" + format_inputs(inputs_) + ")");
   }
-}
-
-void Correction::assertInputAt(std::size_t pos, std::string_view name, char type) const {
-  if ( pos >= inputs_.size() ) {
-    throw std::runtime_error("Correction " + name_ + ": assertArgs got more (name, type) pairs than the "
-        + std::to_string(inputs_.size()) + " inputs of the correction");
-  }
-  const auto& input = inputs_[pos];
-  if ( input.name() != name ) {
-    throw std::runtime_error("Correction " + name_ + ": input " + std::to_string(pos) + " is named '"
-        + input.name() + "', not '" + std::string(name) + "'");
-  }
-  Variable::VarType expected;
-  switch ( type ) {
-    case 'D': case 'd': expected = Variable::VarType::real; break;
-    case 'I': case 'i': expected = Variable::VarType::integer; break;
-    case 'S': case 's': expected = Variable::VarType::string; break;
-    default:
-      throw std::runtime_error("Correction " + name_ + ": assertArgs got unknown type code '"
-          + std::string(1, type) + "' for input " + std::to_string(pos) + " (use 'D', 'I' or 'S')");
-  }
-  if ( input.type() != expected ) {
-    const char* expectedStr = expected == Variable::VarType::real ? "real"
-        : (expected == Variable::VarType::integer ? "int" : "string");
-    throw std::runtime_error("Correction " + name_ + ": input " + std::to_string(pos) + " ('" + input.name()
-        + "') has type " + input.typeStr() + ", not " + expectedStr + " ('" + std::string(1, type) + "')");
+  for (size_t i = 0; i < inputs_.size(); ++i) {
+    const auto& name = args[2 * i];
+    const auto& type = args[2 * i + 1];
+    const auto& input = inputs_[i];
+    if ( name.kind != detail::EvalArg::Kind::String ) {
+      throw std::runtime_error("Correction " + name_ + ": assertArgs name for input " + std::to_string(i) + " is not a string");
+    }
+    if ( name.as_str != input.name() ) {
+      throw std::runtime_error("Correction " + name_ + ": input " + std::to_string(i) + " is named '"
+          + input.name() + "', not '" + std::string(name.as_str) + "'");
+    }
+    Variable::VarType expected;
+    switch ( type.kind == detail::EvalArg::Kind::Integer ? char(type.as_int) : '\0' ) {
+      case 'D': case 'd': expected = Variable::VarType::real; break;
+      case 'I': case 'i': expected = Variable::VarType::integer; break;
+      case 'S': case 's': expected = Variable::VarType::string; break;
+      default:
+        throw std::runtime_error("Correction " + name_ + ": assertArgs got an invalid type code for input "
+            + std::to_string(i) + " ('" + input.name() + "'), expected 'D', 'I' or 'S'");
+    }
+    if ( input.type() != expected ) {
+      const char* expectedStr = expected == Variable::VarType::real ? "real"
+          : (expected == Variable::VarType::integer ? "int" : "string");
+      throw std::runtime_error("Correction " + name_ + ": input " + std::to_string(i) + " ('" + input.name()
+          + "') has type " + input.typeStr() + ", not " + expectedStr
+          + " ('" + std::string(1, char(type.as_int)) + "')");
+    }
   }
 }
 
@@ -1172,7 +1221,7 @@ size_t CompoundCorrection::input_index(const std::string_view name) const {
 double CompoundCorrection::evaluate(const std::vector<Variable::Type>& values) const {
   if ( values.size() != inputs_.size() ) {
     throw std::invalid_argument("Incorrect number of inputs (got " + std::to_string(values.size())
-          + ", expected " + std::to_string(inputs_.size()) + ")");
+          + ", expected " + std::to_string(inputs_.size()) + ": " + format_inputs(inputs_) + ")");
   }
   for (size_t i=0; i < inputs_.size(); ++i) {
     inputs_[i].validate(values[i]);

@@ -79,14 +79,9 @@ namespace detail {
   }
 
   //! Inverse of evalArg(): build a Variable::Type out of a positional evaluation argument.
-  inline Variable::Type toVariableType(const EvalArg& arg) {
-    switch ( arg.kind ) {
-      case EvalArg::Kind::Real: return arg.as_real;
-      case EvalArg::Kind::Integer: return arg.as_int;
-      case EvalArg::Kind::String: return std::string(arg.as_str);
-    }
-    return 0.; // unreachable
-  }
+  //! Defined out-of-line in the library, like all the assertArgs/evaluation checks below, so that
+  //! ROOT/cling JIT-compiled code (e.g. the python bindings) only calls into the compiled code.
+  Variable::Type toVariableType(const EvalArg& arg);
 }
 
 class Formula;
@@ -436,7 +431,11 @@ class Correction {
     template <typename... Args>
     const Correction* assertArgs(const Args&... args) const {
       static_assert(sizeof...(Args) % 2 == 0, "Correction::assertArgs expects (name, type) pairs");
-      assertArgsAt(0, args...);
+      // only the argument marshalling happens here: all the checks are implemented out-of-line
+      // in the library (assert_args), so they are not JIT-compiled when the corrections are used
+      // through the ROOT python bindings
+      std::array<detail::EvalArg, sizeof...(Args)> eargs{detail::evalArg(args)...};
+      assert_args(eargs.data(), eargs.size());
       return this;
     }
     /**
@@ -461,14 +460,9 @@ class Correction {
     double evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed, bool checked = true) const;
     // absolute input index of the pos-th free input (the identity for unbound corrections)
     std::size_t freeIndexAt(std::size_t pos) const { return fixed_.empty() ? pos : freeIdx_.at(pos); }
-    // positional input checks, see assertArgs()
-    template <typename... Rest>
-    void assertArgsAt(std::size_t pos, std::string_view name, char type, const Rest&... rest) const {
-      assertInputAt(pos, name, type);
-      assertArgsAt(pos + 1, rest...);
-    }
-    void assertArgsAt(std::size_t pos) const;
-    void assertInputAt(std::size_t pos, std::string_view name, char type) const;
+    // positional input checks (see assertArgs): implemented out-of-line in the library,
+    // so that the checks are not JIT-compiled together with the header-only template
+    void assert_args(const detail::EvalArg* args, std::size_t nargs) const;
     size_t firstFreeIndex() const;
     size_t lastFreeIndex() const;
     std::vector<std::optional<Variable::Type>> boundSlots() const;
