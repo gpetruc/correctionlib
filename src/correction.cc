@@ -1082,6 +1082,40 @@ Correction::Ref Correction::rbind(const Variable::Type& value) const {
   return Ref(new Correction(*this, std::move(fixed), std::move(data)));
 }
 
+void Correction::assertArgsAt(std::size_t pos) const {
+  if ( pos != inputs_.size() ) {
+    throw std::runtime_error("Correction " + name_ + ": assertArgs got " + std::to_string(pos)
+        + " input(s), but the correction has " + std::to_string(inputs_.size()));
+  }
+}
+
+void Correction::assertInputAt(std::size_t pos, std::string_view name, char type) const {
+  if ( pos >= inputs_.size() ) {
+    throw std::runtime_error("Correction " + name_ + ": assertArgs got more (name, type) pairs than the "
+        + std::to_string(inputs_.size()) + " inputs of the correction");
+  }
+  const auto& input = inputs_[pos];
+  if ( input.name() != name ) {
+    throw std::runtime_error("Correction " + name_ + ": input " + std::to_string(pos) + " is named '"
+        + input.name() + "', not '" + std::string(name) + "'");
+  }
+  Variable::VarType expected;
+  switch ( type ) {
+    case 'D': case 'd': expected = Variable::VarType::real; break;
+    case 'I': case 'i': expected = Variable::VarType::integer; break;
+    case 'S': case 's': expected = Variable::VarType::string; break;
+    default:
+      throw std::runtime_error("Correction " + name_ + ": assertArgs got unknown type code '"
+          + std::string(1, type) + "' for input " + std::to_string(pos) + " (use 'D', 'I' or 'S')");
+  }
+  if ( input.type() != expected ) {
+    const char* expectedStr = expected == Variable::VarType::real ? "real"
+        : (expected == Variable::VarType::integer ? "int" : "string");
+    throw std::runtime_error("Correction " + name_ + ": input " + std::to_string(pos) + " ('" + input.name()
+        + "') has type " + input.typeStr() + ", not " + expectedStr + " ('" + std::string(1, type) + "')");
+  }
+}
+
 CompoundCorrection::CompoundCorrection(const JSONObject& json, const CorrectionSet& context) :
   name_(json.getRequired<const char *>("name")),
   description_(json.getOptional<const char*>("description").value_or("")),

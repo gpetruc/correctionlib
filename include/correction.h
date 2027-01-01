@@ -423,6 +423,23 @@ class Correction {
       return out;
     }
     /**
+     * @brief Check the input names and types at setup time, for safer initialization:
+     *   static Correction::Ref foo = loadCorrection(...)->assertArgs("pt", 'D', "eta", 'D', "type", 'S')->rbind("nominal");
+     *
+     * Expects one (name, type) pair per input, in declaration order. Type codes: 'D' = real,
+     * 'I' = int, 'S' = string (lower case is accepted too). Throws std::runtime_error if the
+     * correction does not have exactly those inputs, with those names and types, in that order.
+     * Returns this, so the check can be chained with bind/rbind/evaluate; note that a chain ending
+     * with bind() returns a pointer owned by this correction, while rbind() returns a
+     * self-contained reference.
+     */
+    template <typename... Args>
+    const Correction* assertArgs(const Args&... args) const {
+      static_assert(sizeof...(Args) % 2 == 0, "Correction::assertArgs expects (name, type) pairs");
+      assertArgsAt(0, args...);
+      return this;
+    }
+    /**
      * @brief Same as bind(), but fixing the value of the *last* input instead of the first one.
      *
      * Since the fixed input is consumed at the bottom of the evaluation tree (e.g. the "scale_factors"
@@ -444,6 +461,14 @@ class Correction {
     double evaluate_args_node(const Content& node, const detail::EvalArg* args, std::size_t nargs, std::size_t& consumed, bool checked = true) const;
     // absolute input index of the pos-th free input (the identity for unbound corrections)
     std::size_t freeIndexAt(std::size_t pos) const { return fixed_.empty() ? pos : freeIdx_.at(pos); }
+    // positional input checks, see assertArgs()
+    template <typename... Rest>
+    void assertArgsAt(std::size_t pos, std::string_view name, char type, const Rest&... rest) const {
+      assertInputAt(pos, name, type);
+      assertArgsAt(pos + 1, rest...);
+    }
+    void assertArgsAt(std::size_t pos) const;
+    void assertInputAt(std::size_t pos, std::string_view name, char type) const;
     size_t firstFreeIndex() const;
     size_t lastFreeIndex() const;
     std::vector<std::optional<Variable::Type>> boundSlots() const;
